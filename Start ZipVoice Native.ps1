@@ -54,26 +54,46 @@ function Read-NativeProfile {
     return $c
 }
 function Invoke-NativeControl {
-    param($Profile,[string]$Helper,[string]$ControlAction)
+    param($Profile,[string]$Helper,[string]$ControlAction,[string]$ExpectedSessionId)
     $limit = if ($ControlAction -eq 'Stop') { ([int]$Profile.StopTimeoutSeconds + 60) * 1000 } else { 120000 }
-    $r = Invoke-OwnedNative 'wsl.exe' @('-d',[string]$Profile.Distro,'--exec','python3','-B',$Helper,'--action',$ControlAction.ToLowerInvariant()) ($Profile | ConvertTo-Json -Depth 8 -Compress) $limit
+    $nativeArguments = @('-d',[string]$Profile.Distro,'--exec','python3','-B',$Helper,'--action',$ControlAction.ToLowerInvariant())
+    if ($ExpectedSessionId) {
+        if ($ControlAction -ne 'Stop' -or $ExpectedSessionId -cnotmatch '^[a-f0-9]{32}$') {
+            throw 'Invalid guarded native session identity'
+        }
+        $nativeArguments += @('--expected-session-id',$ExpectedSessionId)
+    }
+    $r = Invoke-OwnedNative (Join-Path $env:SystemRoot 'System32\wsl.exe') $nativeArguments ($Profile | ConvertTo-Json -Depth 8 -Compress) $limit
     try { $value = $r.Output | ConvertFrom-Json } catch { throw "Native control did not return valid JSON: $($r.Error)" }
     if ($r.ExitCode -ne 0 -or $value.phase -eq 'error') { throw "Native control: $($value.error)" }
     return $value
 }
+function Get-ReadinessCurl {
+    $curl = Join-Path $env:SystemRoot 'System32\curl.exe'
+    $version = Invoke-OwnedNative $curl @('--disable','--version') '' 3000
+    if ($version.ExitCode -ne 0 -or $version.Output -notmatch '^curl ([0-9]+\.[0-9]+\.[0-9]+)' -or
+        [version]$Matches[1] -lt [version]'8.4.0') {
+        throw 'Native HTTPS requires Windows curl 8.4 or later to bound streamed responses.'
+    }
+    return $curl
+}
 function Test-WindowsNativeReady {
-    param([int]$Port,[string]$ExpectedSourceHash)
+    param([int]$Port,[string]$ExpectedSourceHash,$Identity,[string]$Curl)
+    if ($Identity.hostname -cnotmatch '^app\.[a-f0-9]{32}\.zipvoice\.localhost$' -or
+        $Identity.spki -cnotmatch '^[A-Za-z0-9+/]{43}=$') { throw 'Missing authenticated WSL browser identity' }
     try {
         $values=@{}
+        $authority = "$($Identity.hostname):$Port"
         foreach($path in @('/health','/ready','/version')){
-            $request=[Net.WebRequest]::Create("http://127.0.0.1:$Port$path")
-            $request.Proxy=$null;$request.Timeout=1500;$request.ReadWriteTimeout=1500
-            $response=$null;$reader=$null
-            try{
-                $response=$request.GetResponse()
-                $reader=New-Object IO.StreamReader($response.GetResponseStream())
-                $values[$path]=$reader.ReadToEnd()
-            }finally{if($reader){$reader.Dispose()};if($response){$response.Dispose()}}
+            # curl verifies the WSL-provided public key, skips system proxy and
+            # user configuration, and never follows redirects. Its total deadline
+            # and streaming size cap apply before output is buffered by PowerShell.
+            $result = Invoke-OwnedNative $Curl @('--disable','--noproxy','*','--proto','=https',
+                '--insecure','--pinnedpubkey',("sha256//"+$Identity.spki),'--resolve',("${authority}:127.0.0.1"),
+                '--max-time','2','--connect-timeout','1','--max-filesize','65536','--fail','--silent',
+                '--write-out','\n%{http_code}',("https://"+$authority+$path)) '' 2500
+            if ($result.ExitCode -ne 0 -or -not $result.Output.EndsWith("`n200")) { return $false }
+            $values[$path] = $result.Output.Substring(0,$result.Output.Length-4)
         }
         $ready=$values['/ready'] | ConvertFrom-Json
         $version=$values['/version'] | ConvertFrom-Json
@@ -81,22 +101,22 @@ function Test-WindowsNativeReady {
     }catch{return $false}
 }
 function Open-NativeWindow {
-    param([int]$Port)
+    param([int]$Port,$Identity)
     $edge = @((Join-Path ([Environment]::GetEnvironmentVariable('ProgramFiles(x86)')) 'Microsoft\Edge\Application\msedge.exe'),(Join-Path $env:ProgramFiles 'Microsoft\Edge\Application\msedge.exe')) |
         Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
-    if (-not $edge) { throw "Native backend is ready, but Edge is unavailable. Open http://127.0.0.1:$Port manually." }
-    $profile = Join-Path $env:LOCALAPPDATA 'ZipVoiceNative\EdgeProfile'
+    if (-not $edge) { throw "Native backend is ready. Microsoft Edge is required for this private HTTPS identity." }
+    $profile = Join-Path $env:LOCALAPPDATA ("ZipVoiceNative\EdgeProfiles\" + $Identity.hostname)
     $info = New-Object Diagnostics.ProcessStartInfo
     $info.FileName = $edge
     $info.UseShellExecute = $true
     $info.CreateNoWindow = $true
-    $info.Arguments = (@("--app=http://127.0.0.1:$Port","--user-data-dir=$profile",'--no-first-run') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
+    $info.Arguments = (@("--app=https://$($Identity.hostname):$Port","--user-data-dir=$profile","--ignore-certificate-errors-spki-list=$($Identity.spki)","--host-resolver-rules=MAP $($Identity.hostname) 127.0.0.1",'--no-proxy-server','--no-first-run') | ForEach-Object { ConvertTo-NativeArgument $_ }) -join ' '
     $opened = [Diagnostics.Process]::Start($info)
     if ($opened) { $opened.Dispose() }
 }
 function Invoke-NativeMain {
     $c = Read-NativeProfile $ConfigPath (Join-Path $PSScriptRoot 'NativeConfig.example.json')
-    $mapped = Invoke-OwnedNative 'wsl.exe' @('-d',[string]$c.Distro,'--exec','wslpath','-a','-u',(Join-Path $PSScriptRoot 'zipvoice_native_control.py')) '' 30000
+    $mapped = Invoke-OwnedNative (Join-Path $env:SystemRoot 'System32\wsl.exe') @('-d',[string]$c.Distro,'--exec','wslpath','-a','-u',(Join-Path $PSScriptRoot 'zipvoice_native_control.py')) '' 30000
     if ($mapped.ExitCode -ne 0 -or -not $mapped.Output.Trim()) { throw "Could not locate the native control helper in WSL: $($mapped.Error)" }
     $helper = $mapped.Output.Trim()
     if ($Action -ne 'Start') {
@@ -108,13 +128,18 @@ function Invoke-NativeMain {
     Write-Host 'Starting ZipVoice Native (Experimental). Docker and its launcher are unchanged.'
     Write-Host 'Cold engine preparation can take time. Use Stop ZipVoice Native.cmd to cancel safely.'
     $clock = [Diagnostics.Stopwatch]::StartNew()
+    $curl = Get-ReadinessCurl
     $ready = $false
+    $createdSessionId = $null
     try {
         $r = Invoke-NativeControl $c $helper 'Start'
+        if ($r.created_session_id -is [string] -and $r.created_session_id -cmatch '^[a-f0-9]{32}$') {
+            $createdSessionId = $r.created_session_id
+        }
         $lastNotice = -10
         while ($clock.Elapsed.TotalSeconds -lt [double]$c.StartupTimeoutSeconds) {
             if ($r.ready) {
-                if (Test-WindowsNativeReady ([int]$c.Port) ([string]$r.gui_source_hash)) { $ready=$true; break }
+                if (Test-WindowsNativeReady ([int]$c.Port) ([string]$r.gui_source_hash) $r.browser_tls $curl) { $ready=$true; break }
                 $r.reason='Linux is ready; waiting for the matching Windows loopback endpoint'
             }
             if ($r.phase -in @('stopped','resources-outstanding')) { throw "Native startup ended: $($r.phase). Inspect $($r.log)." }
@@ -128,11 +153,13 @@ function Invoke-NativeMain {
         if (-not $ready) { throw 'Native startup deadline expired' }
     } catch {
         $failure = $_
-        try { Invoke-NativeControl $c $helper 'Stop' | Out-Null } catch { Write-Warning "Native cleanup needs attention: $_" }
+        if ($createdSessionId) {
+            try { Invoke-NativeControl $c $helper 'Stop' $createdSessionId | Out-Null } catch { Write-Warning "Native cleanup needs attention: $_" }
+        }
         throw $failure
     }
-    Write-Host "Native backend is ready at http://127.0.0.1:$($c.Port)"
-    if (-not $NoBrowser -and $c.LaunchBrowser) { Open-NativeWindow ([int]$c.Port) }
+    Write-Host "Native HTTPS backend verified at https://$($r.browser_tls.hostname):$($c.Port)"
+    if (-not $NoBrowser -and $c.LaunchBrowser) { Open-NativeWindow ([int]$c.Port) $r.browser_tls }
 }
 if ($MyInvocation.InvocationName -ne '.') {
     try { Invoke-NativeMain; exit 0 } catch { Write-Error $_; exit 1 }

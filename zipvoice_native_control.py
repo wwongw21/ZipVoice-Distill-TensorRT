@@ -2,7 +2,9 @@
 from __future__ import annotations
 import argparse,fcntl,hashlib,importlib.util,json,math,os,signal,socket,stat,subprocess,sys,time,uuid
 from pathlib import Path
-import urllib.request
+import http.client
+import ssl
+import zipvoice_native_https as native_https
 
 class ControlError(RuntimeError): pass
 class ProcessUnknown(ControlError): pass
@@ -64,28 +66,45 @@ def tcp_open(port):
     # Kernel LISTEN entries identify actual local backend occupancy instead.
     try:
         for name in ("/proc/net/tcp","/proc/net/tcp6"):
-            for line in Path(name).read_text().splitlines()[1:]:
-                fields=line.split()
-                if int(fields[1].rsplit(":",1)[1],16)==port and fields[3]=="0A":return True
+            with Path(name).open() as rows:
+                next(rows, None)
+                for line in rows:
+                    fields=line.split()
+                    if int(fields[1].rsplit(":",1)[1],16)==port and fields[3]=="0A":return True
         return False
     except (OSError,ValueError,IndexError) as e:raise ControlError("Kernel port state is unknown: "+str(e))
 
 def owns_port(pid, port):
-    inodes=set()
+    sockets=set()
     try:
-        for line in Path("/proc/net/tcp").read_text().splitlines()[1:]:
-            f=line.split()
-            if f[1]==f"0100007F:{port:04X}" and f[3]=="0A":inodes.add(f[9])
-        return any(p.is_symlink() and os.readlink(p) in {"socket:["+x+"]" for x in inodes}
+        with Path("/proc/net/tcp").open() as rows:
+            next(rows, None)
+            for line in rows:
+                f=line.split()
+                if f[1]==f"0100007F:{port:04X}" and f[3]=="0A":sockets.add(f"socket:[{f[9]}]")
+        return any(p.is_symlink() and os.readlink(p) in sockets
                    for p in Path(f"/proc/{pid}/fd").iterdir())
     except OSError:return False
 
-def request(port, path):
-    opener=urllib.request.build_opener(urllib.request.ProxyHandler({}))
-    with opener.open(f"http://127.0.0.1:{port}{path}",timeout=.5) as response:
-        value=response.read(65537)
-        if response.status!=200 or len(value)>65536:raise ControlError("Invalid native HTTP response")
+def request(port, path, identity_dir, hostname):
+    context = ssl.create_default_context(cafile=str(identity_dir / "server.pem"))
+    connection = http.client.HTTPSConnection("127.0.0.1", port, timeout=1.5, context=context)
+    def expired(signum, frame):
+        raise TimeoutError("Native readiness request exceeded its deadline")
+    # The controller CLI makes probes synchronously on its main thread.
+    previous = signal.signal(signal.SIGALRM, expired)
+    signal.setitimer(signal.ITIMER_REAL, 2.0)
+    try:
+        connection.request("GET", path, headers={"Host": f"{hostname}:{port}"})
+        response = connection.getresponse()
+        value = response.read(65537)
+        if response.status != 200 or len(value) > 65536:
+            raise ControlError("Invalid native HTTPS response")
         return value
+    finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, previous)
+        connection.close()
 
 class Controller:
     def __init__(self,c):
@@ -157,8 +176,9 @@ class Controller:
         # Read-only validation; activation is performed only by the public bootstrap CLI.
         spec=importlib.util.spec_from_file_location("native_profile_bootstrap",self.bootstrap)
         module=importlib.util.module_from_spec(spec);spec.loader.exec_module(module)
-        expected=module.lock_packages(module.LOCK_PATH.read_text())
-        fingerprint=module.lock_fingerprint(module.LOCK_PATH.read_text())
+        lock_text=module.LOCK_PATH.read_text()
+        expected=module.lock_packages(lock_text)
+        fingerprint=module.lock_fingerprint(lock_text)
         target=self.state/"host-envs"/fingerprint
         if not target.exists():
             source=Path(self.c["HostEnvironmentSource"]).expanduser().resolve()
@@ -220,9 +240,11 @@ class Controller:
         ready=False;reason="Waiting for the managed GUI and native runtime"
         if p["argv"][1:]==r["gui_argv"][1:] and owns_port(r["pid"],self.port):
             try:
-                health=request(self.port,"/health")
-                admitted=json.loads(request(self.port,"/ready"))
-                version=json.loads(request(self.port,"/version"))
+                identity_dir = self.state / "control/browser-tls"
+                hostname = r["browser_tls"]["hostname"]
+                health=request(self.port,"/health",identity_dir,hostname)
+                admitted=json.loads(request(self.port,"/ready",identity_dir,hostname))
+                version=json.loads(request(self.port,"/version",identity_dir,hostname))
                 ready=(health==b"ready" and admitted.get("ready") is True
                        and version.get("gui_source_hash")==r["gui_source_hash"]
                        and version.get("runtime_transport")=="native"
@@ -230,33 +252,67 @@ class Controller:
                 if not ready:reason="Public readiness or source/backend identity does not match"
             except Exception as e:reason="Native readiness is not yet proven: "+type(e).__name__
         return {"phase":"ready" if ready else "starting","ready":ready,"pid":r["pid"],
-                "reason":None if ready else reason,"log":str(self.log),"gui_source_hash":r["gui_source_hash"],"url":f"http://127.0.0.1:{self.port}"}
+                "reason":None if ready else reason,"log":str(self.log),"gui_source_hash":r["gui_source_hash"],
+                "browser_tls":r.get("browser_tls"),"session_id":r.get("session_id")}
 
     def start(self):
         existing=self.load()
-        if existing and self.owned(existing):return self.status()
-        if tcp_open(self.port):raise ControlError("Native port is already occupied; no process was started")
+        if existing and self.owned(existing):
+            if not existing.get("browser_tls"):
+                raise ControlError("Stop the previous HTTP native instance before starting the secure launcher")
+            result=self.status()
+            result["created_session_id"]=None
+            return result
+        if existing:
+            resources=self.resources_open(existing)
+            if any(resources.values()):
+                raise ControlError("Previous native resources remain; the ownership record was retained")
+        elif tcp_open(self.port):
+            raise ControlError("Native port is already occupied; no process was started")
         if existing:os.replace(self.record,self.record.with_name("native-gui.stale-"+str(time.time_ns())+".json"))
         host=self.adopt_host_cache()
         self.jobs.mkdir(mode=0o700,parents=True,exist_ok=True);self.outputs.mkdir(mode=0o700,parents=True,exist_ok=True);self.scratch.mkdir(mode=0o700,parents=True,exist_ok=True)
         # Match the public GUI source_hash contract: filename followed by bytes.
         gui_hash=hashlib.sha256(self.gui.name.encode()+self.gui.read_bytes()).hexdigest()
-        command=[str(host),"-B",str(self.bootstrap),"exec","--host","127.0.0.1","--port",str(self.port)]
+        identity = native_https.tls_identity(self.state / "control")
+        command = [str(host), "-B", str(Path(native_https.__file__).resolve()), str(self.gui),
+                   str(self.state / "control/browser-tls"), identity["hostname"], str(self.port)]
         self.log.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
         with self.log.open("ab") as log:
             child=subprocess.Popen(command,cwd=self.app,env=self.environment(),stdin=subprocess.DEVNULL,
                                    stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
         self._child=child
-        p=process_stat(child.pid)
-        if p is None:raise ControlError("Native GUI exited before ownership could be recorded; inspect "+str(self.log))
-        r={"schema":1,"pid":child.pid,"start_token":p["token"],"boot_id":boot(),"app_root":str(self.app),
-           "state_root":str(self.state),"port":self.port,"python_exe":str(host.resolve()),"bootstrap_argv":command,
-           "gui_argv":["python3",str(self.gui),"--host","127.0.0.1","--port",str(self.port)],
-           "gui_source_hash":gui_hash,"observed_children":[]}
-        atomic(self.record,r);return self.status()
+        try:
+            p=process_stat(child.pid)
+            if p is None:raise ControlError("Native GUI exited before ownership could be recorded; inspect "+str(self.log))
+            session_id=uuid.uuid4().hex
+            r={"schema":1,"session_id":session_id,"pid":child.pid,"start_token":p["token"],"boot_id":boot(),"app_root":str(self.app),
+               "state_root":str(self.state),"port":self.port,"python_exe":str(host.resolve()),"bootstrap_argv":command,
+               "gui_argv":command,"browser_tls":identity,
+               "gui_source_hash":gui_hash,"observed_children":[]}
+            atomic(self.record,r)
+        except BaseException:
+            # This direct child started a new session and has not been reaped. Its
+            # PID still identifies our own process group even if it just exited.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            child.wait(timeout=5)
+            raise
+        try:
+            result=self.status()
+        except Exception:
+            try:self.stop(expected_session_id=session_id)
+            except Exception:pass
+            raise
+        result["created_session_id"]=session_id
+        return result
 
-    def stop(self):
+    def stop(self, expected_session_id=None):
         r=self.load()
+        if expected_session_id is not None and (not r or r.get("session_id")!=expected_session_id):
+            raise ControlError("Native session identity changed; no session was stopped")
         if not r:return self.status()
         if self.owned(r):
             r["observed_children"]=list({(x["pid"],x["token"]):x for x in r.get("observed_children",[])+descendants(r["pid"])}.values());atomic(self.record,r)
@@ -269,11 +325,15 @@ class Controller:
         raise ControlError("Native stop deadline expired; ownership and resources retained for inspection")
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument("--action",choices=["start","status","stop"],required=True);args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument("--action",choices=["start","status","stop"],required=True)
+    a.add_argument("--expected-session-id");args=a.parse_args()
     try:
         os.environ["PYTHONDONTWRITEBYTECODE"]="1"
         control=Controller(json.load(sys.stdin))
-        with control.lock():result=getattr(control,args.action)()
+        with control.lock():
+            if args.action=="stop":result=control.stop(args.expected_session_id)
+            elif args.expected_session_id is not None:raise ControlError("A session identity guard is only valid for Stop")
+            else:result=getattr(control,args.action)()
         print(json.dumps(result));return 0
     except Exception as e:
         print(json.dumps({"phase":"error","ready":False,"error":str(e)}));return 2
