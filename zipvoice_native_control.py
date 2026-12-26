@@ -88,7 +88,7 @@ def request(port, path):
         return value
 
 class Controller:
-    def __init__(self,c):
+    def __init__(self,c,*,check_only=False):
         known={"SchemaVersion","Distro","AppRoot","NativePython","HostEnvironmentSource","StateRoot","JobStateRoot",
                "OutputRoot","ScratchRoot","Port","EngineBuildTimeoutSeconds","StartupTimeoutSeconds","StopTimeoutSeconds",
                "LaunchBrowser","PruneCompletedJobs"}
@@ -103,6 +103,9 @@ class Controller:
         self.scratch=Path(c["ScratchRoot"]).expanduser().absolute()
         self.port=int(c["Port"])
         if not 1024<=self.port<=65535 or self.port==8020:raise ControlError("Choose a native port distinct from Docker 8020")
+        for name in ("LaunchBrowser","PruneCompletedJobs"):
+            if name in c and not isinstance(c[name],bool):
+                raise ControlError(name+" must be a JSON boolean")
         if self.state.is_symlink() or self.state in (Path.home(),Path("/"),self.app,Path.home()/".local/state/zipvoice"):
             raise ControlError("StateRoot must be a separate private native profile")
         if len(os.fsencode(str(self.state)))>72:raise ControlError("StateRoot is too long for native Unix sockets; choose a shorter path")
@@ -112,11 +115,15 @@ class Controller:
         if not (self.app/"zipvoice_gui.py").is_file() or not (self.app/"zipvoice_bootstrap.py").is_file():
             raise ControlError("AppRoot does not contain the qualified GUI and bootstrap")
         if not self.native.is_file() or not os.access(self.native,os.X_OK):raise ControlError("NativePython is not executable")
-        for name,default in [("EngineBuildTimeoutSeconds",7200),("StopTimeoutSeconds",60)]:
+        for name,default in [("EngineBuildTimeoutSeconds",7200),("StartupTimeoutSeconds",7800),("StopTimeoutSeconds",60)]:
             if isinstance(c.get(name,default),bool):raise ControlError(name+" must be a number")
             n=float(c.get(name,default))
             if not math.isfinite(n) or n<=0:raise ControlError(name+" must be positive and finite")
-        self.state.mkdir(mode=0o700,parents=True,exist_ok=True);self.state.chmod(0o700)
+        if float(c.get("StartupTimeoutSeconds",7800)) < float(c.get("EngineBuildTimeoutSeconds",7200)) + 480:
+            raise ControlError("StartupTimeoutSeconds must allow 480 seconds beyond the engine build")
+        if not check_only:
+            self.state.mkdir(mode=0o700,parents=True,exist_ok=True)
+            self.state.chmod(0o700)
         self.record=self.state/"control/native-gui.json"
         self.log=self.state/"control/native-gui.log"
         self.gui=self.app/"zipvoice_gui.py";self.bootstrap=self.app/"zipvoice_bootstrap.py";self._child=None
@@ -269,10 +276,13 @@ class Controller:
         raise ControlError("Native stop deadline expired; ownership and resources retained for inspection")
 
 def main():
-    a=argparse.ArgumentParser();a.add_argument("--action",choices=["start","status","stop"],required=True);args=a.parse_args()
+    a=argparse.ArgumentParser();a.add_argument("--action",choices=["start","status","stop","check"],required=True);args=a.parse_args()
     try:
         os.environ["PYTHONDONTWRITEBYTECODE"]="1"
-        control=Controller(json.load(sys.stdin))
+        control=Controller(json.load(sys.stdin),check_only=args.action=="check")
+        if args.action=="check":
+            print(json.dumps({"phase":"profile-checked","ready":False,"port":control.port}))
+            return 0
         with control.lock():result=getattr(control,args.action)()
         print(json.dumps(result));return 0
     except Exception as e:

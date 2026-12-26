@@ -35,7 +35,7 @@ class ControlTests(unittest.TestCase):
   with socket.socket() as s:s.bind(("127.0.0.1",0));port=s.getsockname()[1]
   self.cfg={"SchemaVersion":1,"Distro":"Ubuntu-24.04","AppRoot":str(app),"NativePython":sys.executable,"HostEnvironmentSource":str(self.root/"old-host"),
    "StateRoot":str(self.root/"state"),"JobStateRoot":str(self.root/"state/jobs"),"OutputRoot":str(self.root/"output"),"ScratchRoot":str(self.root/"scratch"),"Port":port,
-   "EngineBuildTimeoutSeconds":7200,"StartupTimeoutSeconds":7500,"StopTimeoutSeconds":2,"LaunchBrowser":False,"PruneCompletedJobs":False}
+   "EngineBuildTimeoutSeconds":7200,"StartupTimeoutSeconds":7800,"StopTimeoutSeconds":2,"LaunchBrowser":False,"PruneCompletedJobs":False}
   self.c=m.Controller(self.cfg);self.owned=[]
  def tearDown(self):
   r=self.c.load()
@@ -60,6 +60,13 @@ class ControlTests(unittest.TestCase):
    if r["phase"]=="stopped":self.fail("Owned fixture exited: "+self.c.log.read_text()[-1000:])
    time.sleep(.03)
   self.fail("Owned test GUI did not become ready: "+repr(r)+" "+self.c.log.read_text()[-1000:])
+ def test_check_does_not_create_state_or_accept_truthy_strings(self):
+  other=self.root/"fresh"
+  config=dict(self.cfg,StateRoot=str(other),JobStateRoot=str(other/"jobs"))
+  m.Controller(config,check_only=True)
+  self.assertFalse(other.exists())
+  with self.assertRaises(m.ControlError):
+   m.Controller(dict(config,PruneCompletedJobs="false"),check_only=True)
  def test_real_start_ready_stop_and_idempotency(self):
   self.start();r=self.ready();pid=r["pid"]
   self.assertEqual(self.start()["pid"],pid);self.assertTrue(m.owns_port(pid,self.cfg["Port"]))
@@ -131,7 +138,7 @@ class ControlTests(unittest.TestCase):
   self.assertEqual(r["gui_source_hash"],expected)
   self.assertNotEqual(expected,hashlib.sha256(self.c.gui.read_bytes()).hexdigest())
  def test_config_paths_and_deadlines_are_validated(self):
-  for key,value in [("StateRoot","/tmp/"+("x"*80)),("Port",8020),("EngineBuildTimeoutSeconds",float("inf")),("StopTimeoutSeconds",True),("JobStateRoot",str(self.root/"foreignjobs")),("ScratchRoot","/")]:
+  for key,value in [("StateRoot","/tmp/"+("x"*80)),("Port",8020),("StartupTimeoutSeconds",7500),("StartupTimeoutSeconds",float("nan")),("EngineBuildTimeoutSeconds",float("inf")),("StopTimeoutSeconds",True),("JobStateRoot",str(self.root/"foreignjobs")),("ScratchRoot","/")]:
    c=dict(self.cfg);c[key]=value
    with self.assertRaises(m.ControlError,msg=key):m.Controller(c)
  def test_native_environment_is_separate_and_explicit(self):
