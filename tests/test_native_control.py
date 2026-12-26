@@ -67,6 +67,29 @@ class ControlTests(unittest.TestCase):
   self.assertFalse(other.exists())
   with self.assertRaises(m.ControlError):
    m.Controller(dict(config,PruneCompletedJobs="false"),check_only=True)
+ def test_profile_check_rejects_coercions_and_ambiguous_paths(self):
+  other=self.root/"fresh"
+  config=dict(self.cfg,StateRoot=str(other),JobStateRoot=str(other/"jobs"))
+  for name,value in [("SchemaVersion",True),("Port",8026.75),("Port","8026"),
+                     ("StopTimeoutSeconds","2"),("EngineBuildTimeoutSeconds",None),
+                     ("OutputRoot",""),("ScratchRoot","relative"),("StateRoot",""),
+                     ("ScratchRoot",str(self.root/"output/foo/..")),
+                     ("JobStateRoot",str(other/"jobs/.."))]:
+   with self.subTest(name=name,value=value),self.assertRaises(m.ControlError):
+    m.Controller(dict(config,**{name:value}),check_only=True)
+   self.assertFalse(other.exists())
+ def test_profile_alias_cannot_change_application_permissions(self):
+  app=Path(self.cfg["AppRoot"])
+  alias=app/"nested"/".."
+  (app/"nested").mkdir()
+  app.chmod(0o755)
+  config=dict(self.cfg,StateRoot=str(alias),JobStateRoot=str(app/"jobs"))
+  with self.assertRaises(m.ControlError):m.Controller(config)
+  self.assertEqual(app.stat().st_mode & 0o777,0o755)
+ def test_symlinked_output_and_scratch_cannot_share_a_directory(self):
+  output=Path(self.cfg["OutputRoot"]);output.mkdir()
+  Path(self.cfg["ScratchRoot"]).symlink_to(output,target_is_directory=True)
+  with self.assertRaises(m.ControlError):m.Controller(self.cfg,check_only=True)
  def test_real_start_ready_stop_and_idempotency(self):
   self.start();r=self.ready();pid=r["pid"]
   self.assertEqual(self.start()["pid"],pid);self.assertTrue(m.owns_port(pid,self.cfg["Port"]))
@@ -100,10 +123,41 @@ class ControlTests(unittest.TestCase):
   self.start("ignore");self.ready();self.c.c["StopTimeoutSeconds"]=.2
   with self.assertRaises(m.ControlError):self.c.stop()
   self.assertIsNotNone(m.process(self.c.load()["pid"]))
- def test_leftover_owned_child_prevents_false_stopped(self):
+ def test_leftover_owned_child_prevents_false_stopped_and_restart(self):
   self.start("leak");self.ready();self.c.c["StopTimeoutSeconds"]=.2
   with self.assertRaises(m.ControlError):self.c.stop()
   self.assertEqual(self.c.status()["phase"],"resources-outstanding")
+  record=self.c.record.read_bytes()
+  self.owned.extend(self.c.load()["observed_children"])
+  with patch.object(self.c,"adopt_host_cache",return_value=Path(sys.executable)) as adopt:
+   with self.assertRaises(m.ControlError):self.c.start()
+   adopt.assert_not_called()
+  self.assertEqual(self.c.record.read_bytes(),record)
+ def test_unrecorded_native_socket_prevents_start_and_false_stopped(self):
+  with socket.socket(socket.AF_UNIX) as sock:
+   sock.bind(str(self.c.state/"running.sock"));sock.listen()
+   with self.assertRaises(m.ControlError):self.c.status()
+   with patch.object(self.c,"adopt_host_cache",return_value=Path(sys.executable)) as adopt:
+    with self.assertRaises(m.ControlError):self.c.start()
+    adopt.assert_not_called()
+  self.assertEqual(self.c.status()["phase"],"stopped")
+ def test_failed_record_write_reaps_new_gui(self):
+  with patch.object(m.os,"replace",side_effect=OSError("disk full")):
+   with self.assertRaisesRegex(OSError,"disk full"):self.start("delay")
+  child=self.c._child
+  try:self.assertIsNotNone(child.poll())
+  finally:
+   if child.poll() is None:child.kill();child.wait()
+  self.assertFalse(self.c.record.exists())
+  self.assertEqual(list(self.c.record.parent.glob("*.tmp")),[])
+ def test_invalid_ownership_record_is_preserved(self):
+  for value in [{},None,{"schema":1,"pid":True}]:
+   m.atomic(self.c.record,value)
+   try:
+    with self.assertRaises(m.ControlError):self.c.status()
+    with self.assertRaises(m.ControlError):self.c.start()
+    self.assertEqual(json.loads(self.c.record.read_text()),value)
+   finally:self.c.record.unlink(missing_ok=True)
  def test_exec_transition_is_reobserved_without_accepting_unknown_command(self):
   self.start("delay");r=self.c.load();good=m.process(r["pid"])
   bad=dict(good);bad["argv"]=["python3","/transient/exec-window"]

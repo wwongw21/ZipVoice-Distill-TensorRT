@@ -11,8 +11,10 @@ def atomic(path, value):
     path.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
     temp=path.with_name("."+path.name+"."+uuid.uuid4().hex+".tmp")
     fd=os.open(temp,os.O_WRONLY|os.O_CREAT|os.O_EXCL,0o600)
-    with os.fdopen(fd,"w") as f:json.dump(value,f,sort_keys=True);f.flush();os.fsync(f.fileno())
-    os.replace(temp,path)
+    try:
+        with os.fdopen(fd,"w") as f:json.dump(value,f,sort_keys=True);f.flush();os.fsync(f.fileno())
+        os.replace(temp,path)
+    finally:temp.unlink(missing_ok=True)
     d=os.open(path.parent,os.O_RDONLY|os.O_DIRECTORY)
     try:os.fsync(d)
     finally:os.close(d)
@@ -92,32 +94,50 @@ class Controller:
         known={"SchemaVersion","Distro","AppRoot","NativePython","HostEnvironmentSource","StateRoot","JobStateRoot",
                "OutputRoot","ScratchRoot","Port","EngineBuildTimeoutSeconds","StartupTimeoutSeconds","StopTimeoutSeconds",
                "LaunchBrowser","PruneCompletedJobs"}
+        if not isinstance(c,dict):raise ControlError("Native profile must be a JSON object")
         if set(c)-known:raise ControlError("Unknown native profile settings: "+", ".join(sorted(set(c)-known)))
-        if c.get("SchemaVersion")!=1:raise ControlError("Unsupported native profile version")
+        if type(c.get("SchemaVersion")) is not int or c["SchemaVersion"]!=1:
+            raise ControlError("Unsupported native profile version")
+
+        def profile_path(name):
+            value=c.get(name)
+            if not isinstance(value,str) or not value.strip() or "\0" in value:
+                raise ControlError(name+" must be a nonempty path")
+            path=Path(value).expanduser()
+            if not path.is_absolute():
+                raise ControlError(name+" must be an absolute path or start with ~/")
+            return path
+
         self.c=c
-        self.app=Path(c["AppRoot"]).expanduser().resolve()
-        self.state=Path(c["StateRoot"]).expanduser().absolute()
-        self.native=Path(c["NativePython"]).expanduser().absolute()
-        self.jobs=Path(c["JobStateRoot"]).expanduser().absolute()
-        self.outputs=Path(c["OutputRoot"]).expanduser().absolute()
-        self.scratch=Path(c["ScratchRoot"]).expanduser().absolute()
-        self.port=int(c["Port"])
+        self.app=profile_path("AppRoot").resolve()
+        self.state=profile_path("StateRoot")
+        self.native=profile_path("NativePython")
+        self.jobs=profile_path("JobStateRoot")
+        self.outputs=profile_path("OutputRoot")
+        self.scratch=profile_path("ScratchRoot")
+        self.host_source=profile_path("HostEnvironmentSource")
+        self.port=c.get("Port")
+        if type(self.port) is not int:raise ControlError("Port must be a JSON integer")
         if not 1024<=self.port<=65535 or self.port==8020:raise ControlError("Choose a native port distinct from Docker 8020")
         for name in ("LaunchBrowser","PruneCompletedJobs"):
             if name in c and not isinstance(c[name],bool):
                 raise ControlError(name+" must be a JSON boolean")
-        if self.state.is_symlink() or self.state in (Path.home(),Path("/"),self.app,Path.home()/".local/state/zipvoice"):
+        # Compare real destinations before creating or chmodding anything.
+        # Keep the original interpreter path so virtualenv symlinks still work.
+        state,jobs,outputs,scratch=(p.resolve() for p in (self.state,self.jobs,self.outputs,self.scratch))
+        protected={Path.home().resolve(),Path("/"),(Path.home()/".local/state/zipvoice").resolve()}
+        if self.state.is_symlink() or state in protected:
             raise ControlError("StateRoot must be a separate private native profile")
         if len(os.fsencode(str(self.state)))>72:raise ControlError("StateRoot is too long for native Unix sockets; choose a shorter path")
-        if len({self.jobs,self.outputs,self.scratch,self.state,self.app})!=5:raise ControlError("Job, output and scratch roots must be separate")
-        if not self.jobs.resolve().is_relative_to(self.state.resolve()):raise ControlError("JobStateRoot must be inside the separate native StateRoot")
-        if self.outputs in (Path.home(),Path("/")) or self.scratch in (Path.home(),Path("/")):raise ControlError("Output and scratch roots must be specific private folders")
+        if len({jobs,outputs,scratch,state,self.app})!=5:raise ControlError("Job, output and scratch roots must be separate")
+        if not jobs.is_relative_to(state):raise ControlError("JobStateRoot must be inside the separate native StateRoot")
+        if outputs in protected or scratch in protected:raise ControlError("Output and scratch roots must be specific private folders")
         if not (self.app/"zipvoice_gui.py").is_file() or not (self.app/"zipvoice_bootstrap.py").is_file():
             raise ControlError("AppRoot does not contain the qualified GUI and bootstrap")
         if not self.native.is_file() or not os.access(self.native,os.X_OK):raise ControlError("NativePython is not executable")
         for name,default in [("EngineBuildTimeoutSeconds",7200),("StartupTimeoutSeconds",7800),("StopTimeoutSeconds",60)]:
-            if isinstance(c.get(name,default),bool):raise ControlError(name+" must be a number")
-            n=float(c.get(name,default))
+            n=c.get(name,default)
+            if type(n) not in (int,float):raise ControlError(name+" must be a JSON number")
             if not math.isfinite(n) or n<=0:raise ControlError(name+" must be positive and finite")
         if float(c.get("StartupTimeoutSeconds",7800)) < float(c.get("EngineBuildTimeoutSeconds",7200)) + 480:
             raise ControlError("StartupTimeoutSeconds must allow 480 seconds beyond the engine build")
@@ -136,9 +156,13 @@ class Controller:
         return f
 
     def load(self):
-        if not self.record.exists():return None
         if self.record.is_symlink():raise ControlError("Ownership record may not be a link")
-        return json.loads(self.record.read_text())
+        try:r=json.loads(self.record.read_text())
+        except FileNotFoundError:return None
+        if (not isinstance(r,dict) or type(r.get("schema")) is not int or r["schema"]!=1
+                or type(r.get("pid")) is not int or r["pid"]<=0):
+            raise ControlError("Invalid native ownership record")
+        return r
 
     def owned(self,r):
         if r.get("app_root")!=str(self.app) or r.get("state_root")!=str(self.state) or r.get("port")!=self.port:
@@ -168,7 +192,7 @@ class Controller:
         fingerprint=module.lock_fingerprint(module.LOCK_PATH.read_text())
         target=self.state/"host-envs"/fingerprint
         if not target.exists():
-            source=Path(self.c["HostEnvironmentSource"]).expanduser().resolve()
+            source=self.host_source.resolve()
             valid,detail=module.validate_environment(source,expected)
             if not valid:raise ControlError("Existing host cache is invalid: "+detail)
             target.parent.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -216,7 +240,9 @@ class Controller:
         r=self.load()
         if self._child is not None:self._child.poll()
         if not r:
-            if tcp_open(self.port):raise ControlError("Native port is occupied by an unmanaged service")
+            resources=self.resources_open({})
+            if resources["tcp_open"]:raise ControlError("Native port is occupied by an unmanaged service")
+            if resources["unix_sockets_open"]:raise ControlError("Native sockets are open without an ownership record")
             return {"phase":"stopped","ready":False,"log":str(self.log)}
         p=self.owned(r)
         if not p:
@@ -242,7 +268,10 @@ class Controller:
     def start(self):
         existing=self.load()
         if existing and self.owned(existing):return self.status()
-        if tcp_open(self.port):raise ControlError("Native port is already occupied; no process was started")
+        resources=self.resources_open(existing or {})
+        if resources["tcp_open"]:raise ControlError("Native port is already occupied; no process was started")
+        if resources["children_alive"] or resources["unix_sockets_open"]:
+            raise ControlError("Native resources are still outstanding; no process was started")
         if existing:os.replace(self.record,self.record.with_name("native-gui.stale-"+str(time.time_ns())+".json"))
         host=self.adopt_host_cache()
         self.jobs.mkdir(mode=0o700,parents=True,exist_ok=True);self.outputs.mkdir(mode=0o700,parents=True,exist_ok=True);self.scratch.mkdir(mode=0o700,parents=True,exist_ok=True)
@@ -254,13 +283,23 @@ class Controller:
             child=subprocess.Popen(command,cwd=self.app,env=self.environment(),stdin=subprocess.DEVNULL,
                                    stdout=log,stderr=subprocess.STDOUT,start_new_session=True,close_fds=True)
         self._child=child
-        p=process_stat(child.pid)
-        if p is None:raise ControlError("Native GUI exited before ownership could be recorded; inspect "+str(self.log))
-        r={"schema":1,"pid":child.pid,"start_token":p["token"],"boot_id":boot(),"app_root":str(self.app),
-           "state_root":str(self.state),"port":self.port,"python_exe":str(host.resolve()),"bootstrap_argv":command,
-           "gui_argv":["python3",str(self.gui),"--host","127.0.0.1","--port",str(self.port)],
-           "gui_source_hash":gui_hash,"observed_children":[]}
-        atomic(self.record,r);return self.status()
+        try:
+            p=process_stat(child.pid)
+            if p is None:raise ControlError("Native GUI exited before ownership could be recorded; inspect "+str(self.log))
+            r={"schema":1,"pid":child.pid,"start_token":p["token"],"boot_id":boot(),"app_root":str(self.app),
+               "state_root":str(self.state),"port":self.port,"python_exe":str(host.resolve()),"bootstrap_argv":command,
+               "gui_argv":["python3",str(self.gui),"--host","127.0.0.1","--port",str(self.port)],
+               "gui_source_hash":gui_hash,"observed_children":[]}
+            atomic(self.record,r)
+        except BaseException:
+            # Until the record is durable, only this controller can stop the new child.
+            child.terminate()
+            try:child.wait(timeout=2)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                child.wait()
+            raise
+        return self.status()
 
     def stop(self):
         r=self.load()
